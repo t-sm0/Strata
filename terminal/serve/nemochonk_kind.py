@@ -40,6 +40,8 @@ from strata_control import nemochonk_family
 ARCH = "nemochonk"
 EXE_PREFIX = "strata-nemochonk"
 REFERENCE = "component:strata-nemochonk"
+#: the same program is also built/shipped as `ncx` (CMake target in engine/src/nemochonk; the 0.1.99 package names it so)
+EXE_NAME_NCX = "ncx"
 #: the id that ends a reply: </s> 2
 END_TEXTS = ("</s>",)
 #: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact / nemochonk-gsq-2.75 / 3.0 / 3.25; the long spellings are the model card's)
@@ -73,18 +75,23 @@ def _base(exe) -> str:
     return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
+def _is_nemochonk_program(exe) -> bool:
+    base = _base(exe)
+    return base.startswith(EXE_PREFIX) or base.removesuffix(".exe") == EXE_NAME_NCX
+
+
 def is_nemochonk(cfg: dict | None) -> bool:
-    """A run config for the NemoChonk engine: its arch, or its program."""
+    """A run config for the NemoChonk engine: its arch, or its program (`strata-nemochonk` or `ncx`)."""
     if not isinstance(cfg, dict):
         return False
     if cfg.get("arch") == ARCH:
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
+    return exe == REFERENCE or _is_nemochonk_program(exe)
 
 
 def is_nemochonk_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+    return _is_nemochonk_program(exe)
 
 
 def is_nemochonk_model_path(path) -> bool:

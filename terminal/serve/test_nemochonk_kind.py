@@ -32,6 +32,11 @@ class KindTest(unittest.TestCase):
         self.assertTrue(K.is_nemochonk({"arch": "nemochonk"}) and K.is_nemochonk({"exe": "component:strata-nemochonk"}) and K.is_nemochonk({"exe": "C:\\x\\strata-nemochonk.exe"}))
         self.assertFalse(K.is_nemochonk({"arch": "ling32", "exe": "strata-ling32"}) or K.is_nemochonk(None) or K.is_nemochonk({}))
         self.assertTrue(K.is_nemochonk_exe("/opt/strata-nemochonk") and not K.is_nemochonk_exe("/opt/strata"))
+        # #533: the unified runtime is also shipped as `ncx` (the engine package 0.1.99 names it so, no strata-nemochonk symlink)
+        for yes in ("/opt/strata/components/shapes/nemochonk/engine/0.1.99-linux-x86_64-cuda-cuda13/ncx", "C:\\x\\ncx.exe", "ncx"):
+            self.assertTrue(K.is_nemochonk_exe(yes) and K.is_nemochonk({"exe": yes}), yes)
+        for no in ("/opt/ncx-foo", "/opt/strata-ncx", "/opt/ncx2"):
+            self.assertFalse(K.is_nemochonk_exe(no), no)
 
     def test_model_paths(self):
         for yes in ("D:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "nemochonk-nano-95b-a7b-compact.strata", "/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", "/m/NemoChonk-Nano-95B-A7B-Preview"):
