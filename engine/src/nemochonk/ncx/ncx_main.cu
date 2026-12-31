@@ -4974,6 +4974,11 @@ bool Engine::vision_borrow_vram(size_t want_bytes, void** out_ptr, size_t* out_b
     if (fb >= want_bytes + (192ull << 20)) return false;
     if (tier.full || !tier.d_pool || tier.nhot_active <= 0) return false;
     if (pp_on) pp_end();
+    CK(cudaStreamSynchronize(st));
+    if (st2) CK(cudaStreamSynchronize(st2));
+    if (st3) CK(cudaStreamSynchronize(st3));
+    if (stc) CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
     vis_ev.clear();
     const int old_nhot = tier.nhot_active;
     const size_t tail_end = tier.slot_off[(size_t)old_nhot - 1] + tier.slot_cap[(size_t)old_nhot - 1];
@@ -6444,8 +6449,12 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     // blocks the host for ~10-20 us each (2 per layer, 28 layers), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
     // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
     // A filtered pool may have just one slot large enough for a miss. Multi-row
-    // decode can then issue more groups than the 16 entries of the pinned ring.
-    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16);
+    // decode can then issue more groups than the 16 entries of the pinned ring: run_moe_pool caps a group at
+    // tier.nhot_active, so a tiny elastic pool (VRAM shrink) would lap the ring and overwrite a table whose
+    // cudaMemcpyAsync has not run yet. Bound the group count; stay on the heap path when it can exceed 16.
+    const int pg_cap = std::max(1, tier.nhot_active > 0 ? tier.nhot_active : tier.nscratch);
+    const int pg_groups = (T * TOPK + pg_cap - 1) / pg_cap + 2;  // + resident group / phase 4-5 second call
+    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16) && pg_groups <= 16;
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
@@ -6746,6 +6755,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;
         const cudaStream_t sf = kcopy ? st : stc;
+        if (!kcopy) {
+            // #12560/#12613 follow-up: phase-3 uploads (hot victims and tmp_scratch slots) must not overwrite slabs that
+            // expert kernels still queued on st -- including the previous layer's phase-2 pool_group -- are reading.
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
         // decode with copy overlap: missed experts on GPU are admitted into the hot region (or scratch if cold) and copied on stc (or st with NCX_KCOPY=1)
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
         std::vector<char> protect((size_t)tier.nslots, 0);
@@ -6864,6 +6879,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     // missing experts: decode steps admit hot misses into VRAM (or scratch if cold), prefill batches use the scratch region
     std::vector<char> bg_protect((size_t)tier.nslots, 0);
     if (decode_like) for (int e : resident) bg_protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+    if (decode_like && tier.nhot_active > 0 && pp.early && miss_stc && !missing.empty()) {
+        // #12560/#12613 follow-up: the first group's stc uploads must also wait until st has finished reading the slots
+        // that kernels queued earlier in this decode step (previous layers / phase-4 early launch) still use.
+        CK(cudaEventRecord(ev_comp[0], st));
+        CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+    }
     size_t i = 0;
     while (i < missing.size()) {
         std::vector<int> grp;
@@ -6963,7 +6984,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             }
         }
     }
-    if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
+    if (decode_like && async_promo && !cpu_list.empty()) {
+        if (tier.nhot_active > 0) {  // the background promotions land on stc and may evict a slot an st kernel still reads
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
+        enqueue_async_promos(l, cpu_list, bg_protect);
+    }
     if (!cjobs.empty()) {
         cpool->wait();
         if (cpu_mapped && T <= 8) {
